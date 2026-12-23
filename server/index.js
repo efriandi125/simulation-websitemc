@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
-import { charge, findSuccess, refund } from './gateway.js';
+import { charge, findSuccess, refund, disburse } from './gateway.js';
 
 const app = express();
 app.use(express.json());
@@ -205,13 +205,79 @@ app.post('/api/bookings/:id/cancel', auth, async (req, res) => {
   res.json({ ...(await view(id)), refundError });
 });
 
+// Penarikan 'pending' tetap menahan saldo sampai hasilnya pasti
+const BALANCE = `SELECT (
+  (SELECT COALESCE(SUM(amount), 0) FROM wallet_entries WHERE user_id = $1)
+  - (SELECT COALESCE(SUM(amount), 0) FROM wallet_withdrawals WHERE user_id = $1 AND status <> 'failed')
+)::int AS balance`;
+
 app.get('/api/wallet', auth, async (req, res) => {
-  const { rows } = await db.query(
+  const { rows: entries } = await db.query(
     `SELECT w.id, w.amount, m.name AS "mcName",
        to_char(w.created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI') AS time
      FROM wallet_entries w JOIN bookings b ON b.id = w.booking_id JOIN mcs m ON m.id = b.mc_id
      WHERE w.user_id = $1 ORDER BY w.id DESC`, [req.uid]);
-  res.json({ balance: rows.reduce((total, r) => total + r.amount, 0), entries: rows });
+  const { rows: withdrawals } = await db.query(
+    `SELECT id, amount, bank_code AS "bankCode", account_number AS "accountNumber", status,
+       transaction_id AS "transactionId"
+     FROM wallet_withdrawals WHERE user_id = $1 ORDER BY id DESC`, [req.uid]);
+  res.json({ ...(await one(BALANCE, [req.uid])), entries, withdrawals });
+});
+
+// Aman diulang: gateway hanya mencairkan sekali untuk reference_id yang sama
+async function sendWithdrawal(res, w) {
+  const finish = (status, trx = null) => db.query(
+    `UPDATE wallet_withdrawals SET status = $2, transaction_id = $3 WHERE id = $1 AND status = 'pending'`,
+    [w.id, status, trx]);
+  try {
+    const trx = await disburse({
+      reference_id: `WD-${w.reference_id}`, amount: w.amount,
+      bank_code: w.bank_code, account_number: w.account_number,
+    });
+    await finish('success', trx);
+    res.json({ status: 'success' });
+  } catch (err) {
+    if (err.rejected || err.cause?.code === 'ECONNREFUSED') {
+      await finish('failed');
+      return fail(res, 400, `Penarikan gagal: ${err.rejected ? err.message : 'gateway tidak aktif'}`);
+    }
+    fail(res, 504, 'Status penarikan belum pasti. Saldo ditahan, klik Cek lagi.');
+  }
+}
+
+app.post('/api/wallet/withdrawals', auth, async (req, res) => {
+  const { amount, bankCode, accountNumber } = req.body ?? {};
+  if (!Number.isInteger(amount) || amount <= 0 || !bankCode || !/^\d{6,30}$/.test(accountNumber))
+    return fail(res, 400, 'Isi nominal, bank, dan nomor rekening dengan benar');
+  const client = await db.connect();
+  let item;
+  try {
+    await client.query('BEGIN');
+    // Kunci user agar dua penarikan bersamaan tidak memakai saldo yang sama
+    await client.query('SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [req.uid]);
+    const { balance } = (await client.query(BALANCE, [req.uid])).rows[0];
+    if (amount <= balance) {
+      item = (await client.query(
+        `INSERT INTO wallet_withdrawals (user_id, amount, bank_code, account_number)
+         VALUES ($1, $2, $3, $4) RETURNING *`, [req.uid, amount, String(bankCode), accountNumber])).rows[0];
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+  if (!item) return fail(res, 400, 'Saldo tidak cukup');
+  await sendWithdrawal(res, item);
+});
+
+app.post('/api/wallet/withdrawals/:id/retry', auth, async (req, res) => {
+  const item = await one(
+    `SELECT * FROM wallet_withdrawals WHERE id = $1 AND user_id = $2 AND status = 'pending'`,
+    [Number.parseInt(req.params.id, 10) || 0, req.uid]);
+  if (!item) return fail(res, 404, 'Penarikan yang tertunda tidak ditemukan');
+  await sendWithdrawal(res, item);
 });
 
 app.use((err, req, res, next) => {

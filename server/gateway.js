@@ -24,3 +24,14 @@ export async function refund(transactionId, body) {
   if (result.status !== 'success') throw new Error(result.message || 'Endpoint refund gateway belum dipasang');
   return result.data.transaction_id;
 }
+
+export async function disburse(body) {
+  const res = await call('/api/v1/payments/disbursements', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const result = await res.json();
+  if (result.status === 'success') return result.data.transaction_id;
+  const error = new Error(result.message || 'Gateway belum mendukung pencairan');
+  error.rejected = res.status >= 400 && res.status < 500; // pasti ditolak, dana tidak berpindah
+  throw error;
+}

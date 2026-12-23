@@ -47,3 +47,10 @@ CREATE TABLE IF NOT EXISTS wallet_entries (
   id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users,
   booking_id INT UNIQUE NOT NULL REFERENCES bookings ON DELETE CASCADE,
   amount INT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+-- penarikan saldo wallet
+CREATE TABLE IF NOT EXISTS wallet_withdrawals (
+  id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users, amount INT NOT NULL CHECK (amount > 0),
+  bank_code TEXT NOT NULL, account_number TEXT NOT NULL,
+  reference_id UUID NOT NULL DEFAULT gen_random_uuid(),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','success','failed')),
+  transaction_id TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
